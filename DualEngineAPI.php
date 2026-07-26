@@ -13,24 +13,26 @@ $ALLOWED_ORIGINS = [
     'https://moviezilladownloadhd.blogspot.com/' // NEW DOMAIN ADDED
 ];
 
-$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+function sendHeaders(array $allowedOrigins) {
+    $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
 
-if (in_array($origin, $ALLOWED_ORIGINS)) {
-    header("Access-Control-Allow-Origin: $origin");
-    header('Access-Control-Allow-Methods: GET, POST');
-    header('Access-Control-Allow-Headers: Content-Type');
-} else {
-    // Fallback for development/testing if needed, else block
-    // header('HTTP/1.1 403 Forbidden'); exit; 
+    if (in_array($origin, $allowedOrigins)) {
+        header("Access-Control-Allow-Origin: $origin");
+        header('Access-Control-Allow-Methods: GET, POST');
+        header('Access-Control-Allow-Headers: Content-Type');
+    } else {
+        // Fallback for development/testing if needed, else block
+        // header('HTTP/1.1 403 Forbidden'); exit; 
+    }
+
+    header('Content-Type: application/json');
+    header('X-Robots-Tag: noindex, nofollow');
 }
 
-header('Content-Type: application/json');
-header('X-Robots-Tag: noindex, nofollow'); 
-
 // 2. CONFIGURATION
-define('TMDB_API_KEY', 'XXXXXXXX_XXXXXXX_XXX');
+if (!defined('TMDB_API_KEY')) define('TMDB_API_KEY', 'XXXXXXXX_XXXXXXX_XXX');
 define('TMDB_BASE_URL', 'https://api.themoviedb.org/3');
-define('CACHE_PATH', __DIR__ . '/cache/');
+if (!defined('CACHE_PATH')) define('CACHE_PATH', __DIR__ . '/cache/');
 
 // 3. CACHE SYSTEM (Auto-Garbage Collection)
 function getCached($key, $duration = 3600) {
@@ -57,19 +59,21 @@ function saveCached($key, $data) {
 }
 
 // 4. ROUTER
-$action = $_GET['action'] ?? '';
-$id = $_GET['id'] ?? ''; // TMDB ID
-$page = $_GET['page'] ?? 1;
-$query = $_GET['query'] ?? '';
-$type = $_GET['type'] ?? 'movie';
+function routeRequest() {
+    $action = $_GET['action'] ?? '';
+    $id = $_GET['id'] ?? ''; // TMDB ID
+    $page = $_GET['page'] ?? 1;
+    $query = $_GET['query'] ?? '';
+    $type = $_GET['type'] ?? 'movie';
 
-switch ($action) {
-    case 'discover': serveDiscover($page, $type); break;
-    case 'search': serveSearch($query); break;
-    case 'details': serveDetails($id, $type); break;
-    case 'stream_sources': serveStreamSources($id, $type, $_GET['s'] ?? 1, $_GET['e'] ?? 1); break;
-    case 'season_details': serveSeasonDetails($id, $_GET['s'] ?? 1); break;
-    default: echo json_encode(['status' => 'error']);
+    switch ($action) {
+        case 'discover': serveDiscover($page, $type); break;
+        case 'search': serveSearch($query); break;
+        case 'details': serveDetails($id, $type); break;
+        case 'stream_sources': serveStreamSources($id, $type, $_GET['s'] ?? 1, $_GET['e'] ?? 1); break;
+        case 'season_details': serveSeasonDetails($id, $_GET['s'] ?? 1); break;
+        default: echo json_encode(['status' => 'error']);
+    }
 }
 
 // =================== LOGIC FUNCTIONS ===================
@@ -80,30 +84,37 @@ function serveDiscover($page, $type) {
     if ($cached) { echo json_encode($cached); return; }
 
     $endpoint = ($type === 'tv') ? '/discover/tv' : '/discover/movie';
-    $params = [
-        'api_key' => TMDB_API_KEY, 'page' => $page, 'language' => 'en-US',
-        'sort_by' => $_GET['sort'] ?? 'popularity.desc',
-        'include_adult' => false, 'with_genres' => $_GET['genre'] ?? ''
-    ];
-    if(!empty($_GET['year'])) {
-        if($type === 'tv') $params['first_air_date_year'] = $_GET['year'];
-        else $params['primary_release_year'] = $_GET['year'];
-    }
-    
-    $data = fetchAPI($endpoint, $params);
+    $data = fetchAPI($endpoint, buildDiscoverParams($page, $type, $_GET));
     if ($data) saveCached($cacheKey, $data);
     echo json_encode($data);
+}
+
+function buildDiscoverParams($page, $type, array $request) {
+    $params = [
+        'api_key' => TMDB_API_KEY, 'page' => $page, 'language' => 'en-US',
+        'sort_by' => $request['sort'] ?? 'popularity.desc',
+        'include_adult' => false, 'with_genres' => $request['genre'] ?? ''
+    ];
+    if(!empty($request['year'])) {
+        if($type === 'tv') $params['first_air_date_year'] = $request['year'];
+        else $params['primary_release_year'] = $request['year'];
+    }
+    return $params;
 }
 
 function serveSearch($query) {
     $params = ['api_key' => TMDB_API_KEY, 'query' => $query, 'include_adult' => false];
     $data = fetchAPI('/search/multi', $params);
+    echo json_encode(filterSearchResults($data));
+}
+
+function filterSearchResults($data) {
     if(isset($data['results'])) {
         $data['results'] = array_values(array_filter($data['results'], function($item) {
             return isset($item['media_type']) && ($item['media_type'] == 'movie' || $item['media_type'] == 'tv');
         }));
     }
-    echo json_encode($data);
+    return $data;
 }
 
 function serveDetails($id, $type) {
@@ -135,6 +146,19 @@ function serveStreamSources($id, $type, $season, $episode) {
     $externalIds = fetchAPI("/{$type}/{$id}/external_ids", ['api_key' => TMDB_API_KEY]);
     $imdbId = $externalIds['imdb_id'] ?? null;
 
+    // --- SERVER 2: SuperEmbed (The Redirector) ---
+    // Logic: Server-side CURL to resolve the final link
+    $finalSuperEmbed = resolveSuperEmbed($imdbId, $id, $season, $episode, $type);
+
+    echo json_encode([
+        'status' => 'success',
+        'type' => $type,
+        'imdb_id' => $imdbId,
+        'servers' => buildServerList($id, $type, $season, $episode, $imdbId, $finalSuperEmbed)
+    ]);
+}
+
+function buildServerList($id, $type, $season, $episode, $imdbId, $finalSuperEmbed) {
     $servers = [];
 
     // --- SERVER 1: VidSrc (Reliable, uses TMDB) ---
@@ -142,9 +166,6 @@ function serveStreamSources($id, $type, $season, $episode) {
     $url1 = "https://vidsrc.xyz/embed/" . ($type === 'tv' ? "tv/{$id}/{$season}/{$episode}" : "movie/{$id}");
     $servers[] = ['label' => 'Server 1 (Fast HD)', 'icon' => '🚀', 'data' => base64_encode($url1)];
 
-    // --- SERVER 2: SuperEmbed (The Redirector) ---
-    // Logic: Server-side CURL to resolve the final link
-    $finalSuperEmbed = resolveSuperEmbed($imdbId, $id, $season, $episode, $type);
     if ($finalSuperEmbed) {
         $servers[] = ['label' => 'Server 2 (Multi-Lang)', 'icon' => '🌍', 'data' => base64_encode($finalSuperEmbed)];
     } else {
@@ -175,18 +196,13 @@ function serveStreamSources($id, $type, $season, $episode) {
         $servers[] = ['label' => 'Server 4 (Premium)', 'icon' => '💎', 'data' => base64_encode($url4)];
     }
 
-    echo json_encode([
-        'status' => 'success',
-        'type' => $type,
-        'imdb_id' => $imdbId,
-        'servers' => $servers
-    ]);
+    return $servers;
 }
 
 // --- HELPER: Resolve SuperEmbed via CURL ---
-function resolveSuperEmbed($imdb, $tmdb, $s, $e, $type) {
+function buildSuperEmbedUrl($imdb, $tmdb, $s, $e, $type) {
     if (!$imdb && !$tmdb) return null;
-    
+
     // Construct the request URL based on user's PHP snippet logic
     $qs = [
         'video_id' => $imdb,
@@ -197,9 +213,14 @@ function resolveSuperEmbed($imdb, $tmdb, $s, $e, $type) {
         $qs['s'] = $s;
         $qs['e'] = $e;
     }
-    
-    $target = "https://getsuperembed.link/?" . http_build_query($qs);
-    
+
+    return "https://getsuperembed.link/?" . http_build_query($qs);
+}
+
+function resolveSuperEmbed($imdb, $tmdb, $s, $e, $type) {
+    $target = buildSuperEmbedUrl($imdb, $tmdb, $s, $e, $type);
+    if (!$target) return null;
+
     $ch = curl_init();
     curl_setopt($ch, CURLOPT_URL, $target);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
@@ -231,5 +252,12 @@ function fetchAPI($endpoint, $params) {
     $res = curl_exec($ch);
     curl_close($ch);
     return ($res) ? json_decode($res, true) : null;
+}
+
+// MOVIEZILA_SKIP_DISPATCH lets the unit tests load these functions without
+// serving a request.
+if (!defined('MOVIEZILA_SKIP_DISPATCH')) {
+    sendHeaders($ALLOWED_ORIGINS);
+    routeRequest();
 }
 ?>
