@@ -158,6 +158,8 @@
                 <div class='w-12 h-12 border-4 border-neon border-t-transparent rounded-full animate-spin'/>
             </div>
 
+            <div class='hidden my-8 p-4 rounded-lg border border-red-500/50 bg-red-500/10 text-red-300 text-sm text-center' id='errorBanner' role='alert'/>
+
             <div class='text-center mt-12 mb-12'>
                 <button class='bg-[#1a1c24] border border-gray-700 text-white px-8 py-3 rounded-full hover:border-neon hover:text-neon transition' id='loadMoreBtn' onclick='loadMore()'>Load More</button>
             </div>
@@ -299,12 +301,36 @@
     let currentPage = 1; let currentType = 'movie'; let activeId = null; let activeSeason = 1; let currentTrailerKey = null; let activeServerUrl = null; 
     
     document.addEventListener('DOMContentLoaded', () => { loadHome(); setupSearch(); });
+    window.addEventListener('unhandledrejection', (e) => { console.error('Unhandled promise rejection:', e.reason); });
+
+    // An API failure must be visible to the user, not only in the console.
+    function showError(message) { const banner = document.getElementById('errorBanner'); banner.innerText = message; banner.classList.remove('hidden'); }
+    function clearError() { document.getElementById('errorBanner').classList.add('hidden'); }
+
+    // Single place where API responses are validated, so no caller can ignore a failure.
+    async function apiRequest(url) {
+        let res;
+        try { res = await fetch(url); } catch (e) { throw new Error(`Network request failed: ${e.message}`); }
+        let data;
+        try { data = await res.json(); } catch (e) { throw new Error(`Server returned a malformed response (HTTP ${res.status}).`); }
+        if (!res.ok || !data || data.status === 'error') { throw new Error((data && data.message) || `Server error (HTTP ${res.status}).`); }
+        if (Array.isArray(data.warnings)) data.warnings.forEach(w => console.warn('API warning:', w));
+        return data;
+    }
+
     function loadHome() { document.getElementById('sectionTitle').innerText = 'Trending Now'; fetchContent('discover'); }
     function filterType(type) { currentType = type; currentPage = 1; document.getElementById('contentGrid').innerHTML = ''; document.getElementById('sectionTitle').innerText = type === 'movie' ? 'Popular Movies' : 'Trending Web Series'; fetchContent('discover'); }
     async function fetchContent(action, query = '') {
-        const loader = document.getElementById('mainLoader'); loader.classList.remove('hidden');
-        let url = `${API_BASE}?action=${action}&page=${currentPage}&type=${currentType}`; if(query) url += `&query=${query}`;
-        try { const res = await fetch(url); const data = await res.json(); if (data.results) renderGrid(data.results); } catch (e) { console.error('Error:', e); } finally { loader.classList.add('hidden'); }
+        const loader = document.getElementById('mainLoader'); loader.classList.remove('hidden'); clearError();
+        let url = `${API_BASE}?action=${action}&page=${currentPage}&type=${currentType}`; if(query) url += `&query=${encodeURIComponent(query)}`;
+        try {
+            const data = await apiRequest(url);
+            if (!Array.isArray(data.results)) throw new Error('Response contained no results list.');
+            renderGrid(data.results);
+        } catch (e) {
+            console.error(`fetchContent(${action}) failed:`, e);
+            showError(`Could not load titles: ${e.message}`);
+        } finally { loader.classList.add('hidden'); }
     }
     function renderGrid(items) {
         const grid = document.getElementById('contentGrid');
@@ -324,20 +350,38 @@
         activeId = id; currentType = type;
         document.getElementById('fakePlayer').classList.remove('hidden'); document.getElementById('videoFrame').classList.add('hidden'); document.getElementById('videoFrame').src = ''; document.getElementById('trailerFrame').classList.add('hidden'); document.getElementById('timerOverlay').classList.add('hidden'); document.getElementById('serverList').innerHTML = ''; document.getElementById('tvSelectors').classList.add('hidden');
         const modal = document.getElementById('playerModal'); modal.classList.remove('hidden'); document.body.style.overflow = 'hidden'; 
-        const res = await fetch(`${API_BASE}?action=details&id=${id}&type=${type}`); const data = await res.json();
-        document.getElementById('mPoster').src = `${IMG_BASE}${data.poster_path}`; document.getElementById('mTitle').innerText = data.title || data.name; document.getElementById('mRating').innerText = `IMDB ${data.vote_average.toFixed(1)}`; document.getElementById('mYear').innerText = (data.release_date || data.first_air_date || '').split('-')[0]; document.getElementById('mPlot').innerText = data.overview ? data.overview : 'No overview available.';
+        let data;
+        try { data = await apiRequest(`${API_BASE}?action=details&id=${id}&type=${type}`); }
+        catch (e) { console.error(`openModal(${id}) failed:`, e); document.getElementById('mTitle').innerText = 'Unavailable'; document.getElementById('mPlot').innerText = `Could not load details: ${e.message}`; return; }
+        document.getElementById('mPoster').src = data.poster_path ? `${IMG_BASE}${data.poster_path}` : ''; document.getElementById('mTitle').innerText = data.title || data.name || 'Untitled'; document.getElementById('mRating').innerText = typeof data.vote_average === 'number' ? `IMDB ${data.vote_average.toFixed(1)}` : 'IMDB N/A'; document.getElementById('mYear').innerText = (data.release_date || data.first_air_date || '').split('-')[0]; document.getElementById('mPlot').innerText = data.overview ? data.overview : 'No overview available.';
         currentTrailerKey = null; if(data.videos && data.videos.results) { const trailer = data.videos.results.find(v => v.type === 'Trailer' && v.site === 'YouTube'); if(trailer) currentTrailerKey = trailer.key; } document.getElementById('trailerBtn').style.display = currentTrailerKey ? 'flex' : 'none';
         if (type === 'tv') { document.getElementById('tvSelectors').classList.remove('hidden'); loadSeasons(data.number_of_seasons); } else { loadServers(id, type); }
     }
     function closeModal() { document.getElementById('playerModal').classList.add('hidden'); document.getElementById('videoFrame').src = ''; document.body.style.overflow = 'auto'; }
     function playTrailer() { if(!currentTrailerKey) return; const frame = document.getElementById('trailerFrame'); document.getElementById('fakePlayer').classList.add('hidden'); document.getElementById('videoFrame').classList.add('hidden'); document.getElementById('timerOverlay').classList.add('hidden'); frame.classList.remove('hidden'); frame.src = `https://www.youtube.com/embed/${currentTrailerKey}?autoplay=1`; }
-    function loadSeasons(count) { const select = document.getElementById('seasonSelect'); select.innerHTML = '<option>Select Season</option>'; for(let i=1; i<=count; i++) { select.innerHTML += `<option value="${i}">Season ${i}</option>`; } select.value = 1; loadEpisodes(1); }
-    async function loadEpisodes(season) { activeSeason = season; const res = await fetch(`${API_BASE}?action=season_details&id=${activeId}&s=${season}`); const data = await res.json(); const select = document.getElementById('episodeSelect'); select.innerHTML = '<option>Select Episode</option>'; if(data.episodes) { data.episodes.forEach(ep => { select.innerHTML += `<option value="${ep.episode_number}">Ep ${ep.episode_number}: ${ep.name}</option>`; }); } loadServers(activeId, 'tv', season, 1); }
+    function loadSeasons(count) { const select = document.getElementById('seasonSelect'); select.innerHTML = '<option>Select Season</option>'; const total = Number(count) || 0; if(!total) console.warn('loadSeasons: details response had no season count'); for(let i=1; i<=total; i++) { select.innerHTML += `<option value="${i}">Season ${i}</option>`; } select.value = 1; loadEpisodes(1); }
+    async function loadEpisodes(season) {
+        activeSeason = season; const select = document.getElementById('episodeSelect'); select.innerHTML = '<option>Select Episode</option>';
+        try {
+            const data = await apiRequest(`${API_BASE}?action=season_details&id=${activeId}&s=${season}`);
+            if (!Array.isArray(data.episodes)) throw new Error('Response contained no episode list.');
+            data.episodes.forEach(ep => { select.innerHTML += `<option value="${ep.episode_number}">Ep ${ep.episode_number}: ${ep.name}</option>`; });
+        } catch (e) {
+            console.error(`loadEpisodes(${season}) failed:`, e);
+            select.innerHTML = '<option>Episodes unavailable</option>';
+            showError(`Could not load episodes: ${e.message}`);
+        }
+        loadServers(activeId, 'tv', season, 1);
+    }
     function selectEpisode(ep) { loadServers(activeId, 'tv', activeSeason, ep); document.getElementById('fakePlayer').classList.remove('hidden'); document.getElementById('videoFrame').classList.add('hidden'); document.getElementById('videoFrame').src = ''; document.getElementById('timerOverlay').classList.add('hidden'); }
     async function loadServers(id, type, s=1, e=1) {
         let url = `${API_BASE}?action=stream_sources&id=${id}&type=${type}`; if(type === 'tv') url += `&s=${s}&e=${e}`;
-        const res = await fetch(url); const data = await res.json(); const list = document.getElementById('serverList'); list.innerHTML = '';
-        if(data.servers) { activeServerUrl = data.servers[0].data; data.servers.forEach((server, index) => { const btn = document.createElement('div'); btn.className = `server-btn bg-[#1a1c24] p-3 rounded cursor-pointer flex flex-col items-center justify-center gap-1 ${index === 0 ? 'active' : ''}`; btn.innerHTML = `<span class="text-xl">${server.icon}</span><span class="text-xs font-bold text-gray-300">${server.label}</span>`; btn.dataset.url = server.data; btn.onclick = () => { document.querySelectorAll('.server-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active'); activeServerUrl = server.data; triggerMoneyLoop(); }; list.appendChild(btn); }); }
+        const list = document.getElementById('serverList'); list.innerHTML = ''; activeServerUrl = null;
+        let data;
+        try { data = await apiRequest(url); }
+        catch (err) { console.error(`loadServers(${id}) failed:`, err); list.innerHTML = `<p class="col-span-full text-center text-sm text-red-400">Could not load servers: ${err.message}</p>`; return; }
+        if(Array.isArray(data.servers) && data.servers.length) { activeServerUrl = data.servers[0].data; data.servers.forEach((server, index) => { const btn = document.createElement('div'); btn.className = `server-btn bg-[#1a1c24] p-3 rounded cursor-pointer flex flex-col items-center justify-center gap-1 ${index === 0 ? 'active' : ''}`; btn.innerHTML = `<span class="text-xl">${server.icon}</span><span class="text-xs font-bold text-gray-300">${server.label}</span>`; btn.dataset.url = server.data; btn.onclick = () => { document.querySelectorAll('.server-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active'); activeServerUrl = server.data; triggerMoneyLoop(); }; list.appendChild(btn); }); }
+        else { console.warn(`loadServers(${id}): API returned no servers`); list.innerHTML = '<p class="col-span-full text-center text-sm text-gray-400">No streaming servers are available for this title.</p>'; }
     }
     function triggerMoneyLoop() {
         document.getElementById('fakePlayer').classList.add('hidden'); document.getElementById('trailerFrame').classList.add('hidden');
@@ -347,7 +391,12 @@
     }
     function revealPlayer() {
         document.getElementById('timerOverlay').classList.add('hidden'); const frame = document.getElementById('videoFrame');
-        if(activeServerUrl) { const decodedUrl = atob(activeServerUrl); if (decodedUrl.includes('godriveplayer.com')) { frame.referrerPolicy = "no-referrer"; } else { frame.referrerPolicy = "origin"; } frame.src = decodedUrl; frame.classList.remove('hidden'); }
+        if(!activeServerUrl) { console.error('revealPlayer: no server selected'); showError('No streaming server selected. Please pick a server and try again.'); return; }
+        let decodedUrl;
+        try { decodedUrl = atob(activeServerUrl); }
+        catch (e) { console.error('revealPlayer: server link is not valid base64:', e); showError('This server returned an unreadable link. Please try another server.'); return; }
+        if (decodedUrl.includes('godriveplayer.com')) { frame.referrerPolicy = "no-referrer"; } else { frame.referrerPolicy = "origin"; }
+        frame.src = decodedUrl; frame.classList.remove('hidden');
     }
     function loadMore() { currentPage++; fetchContent('discover'); }
     //]]>
