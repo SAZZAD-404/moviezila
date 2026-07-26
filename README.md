@@ -28,13 +28,13 @@ DualEngineAPI.php Setup:
 
 Nayi file banao ya edit karo.
 
-Security: $ALLOWED_ORIGINS array mein apne saare domains add karo (Filmyzilla, Vega, Bollyflix, etc.).
+Security: $ALLOWED_ORIGINS array mein apne saare domains add karo (Filmyzilla, Vega, Bollyflix, etc.). Origin exactly `https://domain.com` format mein likho (trailing slash ke bina), warna browser ka Origin header match nahi karega. Jo origin list mein nahi hai, uska request 403 ho jayega.
 
-API Key: define('TMDB_API_KEY', 'YOUR_TMDB_API_KEY_HERE'); wali line mein apni asli key daalo.
+API Key: Key code mein hardcode NAHI karni. Hostinger Panel mein environment variable `TMDB_API_KEY` set karo (ya .env web root ke bahar rakh kar load karo). Key missing hone par API 500 return karega.
 
 cleaner.php Setup:
 
-Ye file same folder mein rahegi. Isme koi edit karne ki zaroorat nahi hai.
+Ye file same folder mein rahegi. Isme koi edit karne ki zaroorat nahi hai. Ye sirf CLI (Cron) se chalti hai. Browser se manually chalana ho to environment variable `CLEANER_TOKEN` set karo aur `cleaner.php?token=<CLEANER_TOKEN>` open karo; token ke bina 404 milega.
 
 Cron Job (Automation):
 
