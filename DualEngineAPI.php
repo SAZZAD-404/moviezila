@@ -32,28 +32,104 @@ define('TMDB_API_KEY', 'XXXXXXXX_XXXXXXX_XXX');
 define('TMDB_BASE_URL', 'https://api.themoviedb.org/3');
 define('CACHE_PATH', __DIR__ . '/cache/');
 
+// PHP notices/warnings must never leak into the JSON body.
+ini_set('display_errors', '0');
+
+// Raised when an upstream provider (TMDB, SuperEmbed) cannot be reached or
+// answers with something unusable.
+class UpstreamException extends RuntimeException {}
+
+// Raised when the caller sends a request we cannot act on.
+class BadRequestException extends RuntimeException {}
+
+function respond($payload, $httpStatus = 200) {
+    http_response_code($httpStatus);
+    $json = json_encode($payload);
+    if ($json === false) {
+        http_response_code(500);
+        error_log('DualEngineAPI: failed to encode response: ' . json_last_error_msg());
+        echo '{"status":"error","message":"Failed to encode response."}';
+        return;
+    }
+    echo $json;
+}
+
+function respondError($message, $httpStatus = 500) {
+    respond(['status' => 'error', 'message' => $message], $httpStatus);
+}
+
+set_exception_handler(function ($e) {
+    error_log('DualEngineAPI: uncaught ' . get_class($e) . ': ' . $e->getMessage());
+    respondError('Internal server error.', 500);
+});
+
+set_error_handler(function ($severity, $message, $file, $line) {
+    // Let PHP warnings/notices surface as exceptions so they cannot be ignored.
+    if (!(error_reporting() & $severity)) return false;
+    throw new ErrorException($message, 0, $severity, $file, $line);
+});
+
 // 3. CACHE SYSTEM (Auto-Garbage Collection)
 function getCached($key, $duration = 3600) {
     $file = CACHE_PATH . md5($key) . '.json';
-    if (file_exists($file)) {
-        if ((time() - filemtime($file)) < $duration) {
-            return json_decode(file_get_contents($file), true);
-        } else { @unlink($file); }
+    if (!file_exists($file)) return null;
+
+    if ((time() - filemtime($file)) >= $duration) {
+        if (!@unlink($file)) error_log("DualEngineAPI: could not remove expired cache file {$file}");
+        return null;
     }
-    return null;
+
+    $raw = @file_get_contents($file);
+    if ($raw === false) {
+        error_log("DualEngineAPI: could not read cache file {$file}");
+        return null;
+    }
+
+    $data = json_decode($raw, true);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        error_log("DualEngineAPI: corrupt cache file {$file}: " . json_last_error_msg());
+        @unlink($file);
+        return null;
+    }
+    return $data;
 }
 
 function saveCached($key, $data) {
-    if (!is_dir(CACHE_PATH)) mkdir(CACHE_PATH, 0755, true);
+    if (!is_dir(CACHE_PATH) && !@mkdir(CACHE_PATH, 0755, true) && !is_dir(CACHE_PATH)) {
+        error_log('DualEngineAPI: could not create cache directory ' . CACHE_PATH);
+        return false;
+    }
+
     // Garbage collection: 5% chance
     if (rand(1, 100) <= 5) {
         $files = glob(CACHE_PATH . '*');
+        if ($files === false) {
+            error_log('DualEngineAPI: cache garbage collection could not list ' . CACHE_PATH);
+            $files = [];
+        }
         $now = time();
         foreach ($files as $f) {
-            if (is_file($f) && ($now - filemtime($f) >= 86400)) @unlink($f);
+            if (is_file($f) && ($now - filemtime($f) >= 86400) && !@unlink($f)) {
+                error_log("DualEngineAPI: garbage collection could not remove {$f}");
+            }
         }
     }
-    file_put_contents(CACHE_PATH . md5($key) . '.json', json_encode($data));
+
+    $json = json_encode($data);
+    if ($json === false) {
+        error_log('DualEngineAPI: could not encode cache entry: ' . json_last_error_msg());
+        return false;
+    }
+
+    // Write to a temp file first so a partial write can never be served as cache.
+    $file = CACHE_PATH . md5($key) . '.json';
+    $tmp = $file . '.' . getmypid() . '.tmp';
+    if (@file_put_contents($tmp, $json) !== strlen($json) || !@rename($tmp, $file)) {
+        error_log("DualEngineAPI: could not write cache file {$file}");
+        @unlink($tmp);
+        return false;
+    }
+    return true;
 }
 
 // 4. ROUTER
@@ -63,21 +139,36 @@ $page = $_GET['page'] ?? 1;
 $query = $_GET['query'] ?? '';
 $type = $_GET['type'] ?? 'movie';
 
-switch ($action) {
-    case 'discover': serveDiscover($page, $type); break;
-    case 'search': serveSearch($query); break;
-    case 'details': serveDetails($id, $type); break;
-    case 'stream_sources': serveStreamSources($id, $type, $_GET['s'] ?? 1, $_GET['e'] ?? 1); break;
-    case 'season_details': serveSeasonDetails($id, $_GET['s'] ?? 1); break;
-    default: echo json_encode(['status' => 'error']);
+try {
+    switch ($action) {
+        case 'discover': serveDiscover($page, $type); break;
+        case 'search': serveSearch($query); break;
+        case 'details': serveDetails(requireId($id), $type); break;
+        case 'stream_sources': serveStreamSources(requireId($id), $type, $_GET['s'] ?? 1, $_GET['e'] ?? 1); break;
+        case 'season_details': serveSeasonDetails(requireId($id), $_GET['s'] ?? 1); break;
+        case '': throw new BadRequestException('Missing "action" parameter.');
+        default: throw new BadRequestException("Unknown action \"{$action}\".");
+    }
+} catch (BadRequestException $e) {
+    respondError($e->getMessage(), 400);
+} catch (UpstreamException $e) {
+    error_log('DualEngineAPI: upstream failure: ' . $e->getMessage());
+    respondError('Upstream provider unavailable. Please try again.', 502);
 }
 
 // =================== LOGIC FUNCTIONS ===================
 
+function requireId($id) {
+    if ($id === '' || !ctype_digit((string) $id)) {
+        throw new BadRequestException('Parameter "id" must be a numeric TMDB id.');
+    }
+    return $id;
+}
+
 function serveDiscover($page, $type) {
     $cacheKey = "disc_{$type}_{$page}_" . http_build_query($_GET);
     $cached = getCached($cacheKey, 3600);
-    if ($cached) { echo json_encode($cached); return; }
+    if ($cached) { respond($cached); return; }
 
     $endpoint = ($type === 'tv') ? '/discover/tv' : '/discover/movie';
     $params = [
@@ -91,11 +182,13 @@ function serveDiscover($page, $type) {
     }
     
     $data = fetchAPI($endpoint, $params);
-    if ($data) saveCached($cacheKey, $data);
-    echo json_encode($data);
+    saveCached($cacheKey, $data);
+    respond($data);
 }
 
 function serveSearch($query) {
+    if (trim($query) === '') throw new BadRequestException('Parameter "query" is required for search.');
+
     $params = ['api_key' => TMDB_API_KEY, 'query' => $query, 'include_adult' => false];
     $data = fetchAPI('/search/multi', $params);
     if(isset($data['results'])) {
@@ -103,37 +196,46 @@ function serveSearch($query) {
             return isset($item['media_type']) && ($item['media_type'] == 'movie' || $item['media_type'] == 'tv');
         }));
     }
-    echo json_encode($data);
+    respond($data);
 }
 
 function serveDetails($id, $type) {
     $cacheKey = "det_{$type}_{$id}";
     $cached = getCached($cacheKey, 86400); // 24 Hr Cache for details
-    if ($cached) { echo json_encode($cached); return; }
+    if ($cached) { respond($cached); return; }
 
     $endpoint = ($type === 'tv') ? "/tv/{$id}" : "/movie/{$id}";
     $params = ['api_key' => TMDB_API_KEY, 'append_to_response' => 'videos,credits,similar,recommendations'];
     
     $data = fetchAPI($endpoint, $params);
-    if ($data) saveCached($cacheKey, $data);
-    echo json_encode($data);
+    saveCached($cacheKey, $data);
+    respond($data);
 }
 
 function serveSeasonDetails($id, $season) {
     $cacheKey = "sea_{$id}_{$season}";
     $cached = getCached($cacheKey, 86400);
-    if ($cached) { echo json_encode($cached); return; }
+    if ($cached) { respond($cached); return; }
     
     $data = fetchAPI("/tv/{$id}/season/{$season}", ['api_key' => TMDB_API_KEY]);
-    if ($data) saveCached($cacheKey, $data);
-    echo json_encode($data);
+    saveCached($cacheKey, $data);
+    respond($data);
 }
 
 // *** THE MONEY MAKER: V3.0 STREAMING LOGIC ***
 function serveStreamSources($id, $type, $season, $episode) {
     // 1. Fetch External IDs (We need IMDB ID for 2Embed/GoDrive)
-    $externalIds = fetchAPI("/{$type}/{$id}/external_ids", ['api_key' => TMDB_API_KEY]);
-    $imdbId = $externalIds['imdb_id'] ?? null;
+    // A failure here only costs us the IMDB-only servers, so degrade instead of aborting.
+    $imdbId = null;
+    $warnings = [];
+    try {
+        $externalIds = fetchAPI("/{$type}/{$id}/external_ids", ['api_key' => TMDB_API_KEY]);
+        $imdbId = $externalIds['imdb_id'] ?? null;
+        if (!$imdbId) $warnings[] = 'No IMDB id available for this title; IMDB-based servers were skipped.';
+    } catch (UpstreamException $e) {
+        error_log('DualEngineAPI: external_ids lookup failed: ' . $e->getMessage());
+        $warnings[] = 'Could not resolve IMDB id; IMDB-based servers were skipped.';
+    }
 
     $servers = [];
 
@@ -144,7 +246,12 @@ function serveStreamSources($id, $type, $season, $episode) {
 
     // --- SERVER 2: SuperEmbed (The Redirector) ---
     // Logic: Server-side CURL to resolve the final link
-    $finalSuperEmbed = resolveSuperEmbed($imdbId, $id, $season, $episode, $type);
+    $finalSuperEmbed = null;
+    try {
+        $finalSuperEmbed = resolveSuperEmbed($imdbId, $id, $season, $episode, $type);
+    } catch (UpstreamException $e) {
+        error_log('DualEngineAPI: SuperEmbed resolve failed: ' . $e->getMessage());
+    }
     if ($finalSuperEmbed) {
         $servers[] = ['label' => 'Server 2 (Multi-Lang)', 'icon' => '🌍', 'data' => base64_encode($finalSuperEmbed)];
     } else {
@@ -175,11 +282,12 @@ function serveStreamSources($id, $type, $season, $episode) {
         $servers[] = ['label' => 'Server 4 (Premium)', 'icon' => '💎', 'data' => base64_encode($url4)];
     }
 
-    echo json_encode([
+    respond([
         'status' => 'success',
         'type' => $type,
         'imdb_id' => $imdbId,
-        'servers' => $servers
+        'servers' => $servers,
+        'warnings' => $warnings
     ]);
 }
 
@@ -211,8 +319,13 @@ function resolveSuperEmbed($imdb, $tmdb, $s, $e, $type) {
     curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36');
     
     $response = curl_exec($ch);
+    $error = curl_error($ch);
     $finalUrl = curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
     curl_close($ch);
+
+    if ($response === false) {
+        throw new UpstreamException("SuperEmbed request to {$target} failed: {$error}");
+    }
 
     // If we got a valid URL back that isn't the source
     if ($finalUrl && filter_var($finalUrl, FILTER_VALIDATE_URL) && $finalUrl != $target) {
@@ -229,7 +342,25 @@ function fetchAPI($endpoint, $params) {
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
     curl_setopt($ch, CURLOPT_TIMEOUT, 5);
     $res = curl_exec($ch);
+    $error = curl_error($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
-    return ($res) ? json_decode($res, true) : null;
+
+    if ($res === false) {
+        throw new UpstreamException("TMDB request to {$endpoint} failed: {$error}");
+    }
+    if ($httpCode < 200 || $httpCode >= 300) {
+        throw new UpstreamException("TMDB request to {$endpoint} returned HTTP {$httpCode}: {$res}");
+    }
+
+    $data = json_decode($res, true);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        throw new UpstreamException("TMDB request to {$endpoint} returned invalid JSON: " . json_last_error_msg());
+    }
+    if (isset($data['success']) && $data['success'] === false) {
+        $message = $data['status_message'] ?? 'unknown error';
+        throw new UpstreamException("TMDB request to {$endpoint} rejected: {$message}");
+    }
+    return $data;
 }
 ?>
