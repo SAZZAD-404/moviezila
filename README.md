@@ -84,7 +84,24 @@ if (decodedUrl.includes('godriveplayer.com')) {
 
 C. Adsterra Syntax Fix: Blogger mein hamesha <script></script> use karna, kabhi bhi self-closing <script /> mat use karna, warna ads gayab ho jayenge.
 
-5. Final Checklist (Deployment ke baad)
+5. Unit Tests (Local Development)
+Backend logic ke liye PHPUnit tests hain (`tests/` folder). Ye tests koi network call nahi karte.
+
+Install:
+
+composer install
+
+Run:
+
+composer test
+
+Coverage report (PCOV ya Xdebug chahiye):
+
+composer test:coverage
+
+Note: `tests/`, `composer.json`, `phpunit.xml` sirf development ke liye hain. Hostinger par upload karne ki zaroorat nahi hai — sirf `DualEngineAPI.php` aur `cleaner.php` upload karo (dono standalone hi chalte hain).
+
+6. Final Checklist (Deployment ke baad)
 Ads Check: Kya Pop-under khul raha hai? Kya Banners (Top/Bottom/Native) dikh rahe hain?
 
 Stream Check: Kya Movie play ho rahi hai bina 404 error ke?

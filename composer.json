@@ -1,0 +1,12 @@
+{
+    "name": "sazzad-404/moviezila",
+    "description": "MovieZila dual engine streaming API",
+    "type": "project",
+    "require-dev": {
+        "phpunit/phpunit": "^10.5"
+    },
+    "scripts": {
+        "test": "phpunit",
+        "test:coverage": "phpunit --coverage-text"
+    }
+}
